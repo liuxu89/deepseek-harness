@@ -1,0 +1,336 @@
+name: Build Windows Native Client (Latest Alpha)
+
+on:
+  schedule:
+    # Check upstream deepseek-ai/deepseek-harness for new alpha releases every 6 hours.
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: '上游源码 tag 或分支（留空自动检测最新 alpha 版本，例如 dsh-v0.2.3-alpha.3）'
+        type: string
+        default: ''
+        required: false
+      compression_level:
+        description: 'NSIS 安装器压缩等级：3 打包更快，7 体积更小'
+        type: choice
+        options: ['3', '7']
+        default: '3'
+        required: true
+      publish_release:
+        description: '打包完成后自动发布到本仓库 GitHub Releases'
+        type: boolean
+        default: true
+        required: true
+      force_rebuild:
+        description: '即使本仓库已有该版本的 Windows 安装包 Release，也强制重新构建'
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-alpha-${{ inputs.source_ref || 'latest-alpha' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: deepseek-ai/deepseek-harness
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  resolve:
+    name: Resolve latest upstream alpha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      should_build: ${{ steps.detect.outputs.should_build }}
+      target_ref: ${{ steps.detect.outputs.target_ref }}
+      release_tag: ${{ steps.detect.outputs.release_tag }}
+      upstream_url: ${{ steps.detect.outputs.upstream_url }}
+    steps:
+      - name: Detect latest upstream alpha release
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process')
+          const fs = require('node:fs')
+
+          const upstreamRepo = process.env.UPSTREAM_REPO
+          const currentRepo = process.env.GITHUB_REPOSITORY
+          const inputRef = (process.env.INPUT_SOURCE_REF || '').trim()
+          const forceRebuild = process.env.INPUT_FORCE_REBUILD === 'true'
+
+          function ghApi(endpoint) {
+            const out = execFileSync('gh', ['api', endpoint], { encoding: 'utf8' })
+            return JSON.parse(out)
+          }
+
+          function parseAlphaVersion(tag) {
+            const m = /^dsh-v(\d+)\.(\d+)\.(\d+)-alpha\.(\d+)$/.exec(tag)
+            if (!m) return null
+            return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+          }
+
+          function compareVersionDesc(a, b) {
+            for (let i = 0; i < 4; i++) {
+              if (a[i] !== b[i]) return b[i] - a[i]
+            }
+            return 0
+          }
+
+          let targetRef = ''
+          let releaseTag = ''
+          let upstreamUrl = ''
+
+          if (inputRef) {
+            targetRef = inputRef
+            if (/^dsh-v/.test(inputRef)) {
+              releaseTag = inputRef
+              upstreamUrl = `https://github.com/${upstreamRepo}/releases/tag/${inputRef}`
+            } else {
+              const commit = ghApi(`repos/${upstreamRepo}/commits/${encodeURIComponent(inputRef)}`)
+              const shortSha = commit.sha.slice(0, 7)
+              const safeBranch = inputRef.replace(/[^A-Za-z0-9._-]+/g, '-')
+              releaseTag = `win-${safeBranch}-${shortSha}`
+              upstreamUrl = `https://github.com/${upstreamRepo}/commit/${commit.sha}`
+            }
+          } else {
+            const releases = ghApi(`repos/${upstreamRepo}/releases?per_page=100`)
+            const alphaReleases = releases
+              .filter(r => !r.draft && parseAlphaVersion(r.tag_name) !== null)
+              .sort((a, b) => compareVersionDesc(parseAlphaVersion(a.tag_name), parseAlphaVersion(b.tag_name)))
+
+            if (alphaReleases.length === 0) {
+              throw new Error(`No alpha releases matching dsh-vX.Y.Z-alpha.N found in ${upstreamRepo}`)
+            }
+            const latest = alphaReleases[0]
+            targetRef = latest.tag_name
+            releaseTag = latest.tag_name
+            upstreamUrl = latest.html_url
+          }
+
+          let alreadyBuilt = false
+          try {
+            const existing = ghApi(`repos/${currentRepo}/releases/tags/${encodeURIComponent(releaseTag)}`)
+            alreadyBuilt = Array.isArray(existing.assets) && existing.assets.some(a => a.name.endsWith('.exe'))
+          } catch {
+            alreadyBuilt = false
+          }
+
+          const shouldBuild = forceRebuild || !alreadyBuilt
+          const outputLines = [
+            `should_build=${shouldBuild}`,
+            `target_ref=${targetRef}`,
+            `release_tag=${releaseTag}`,
+            `upstream_url=${upstreamUrl}`,
+          ]
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `${outputLines.join('\n')}\n`)
+
+          const summary = [
+            '### Upstream Alpha Check',
+            `- **Upstream**: \`${upstreamRepo}\``,
+            `- **Target Ref**: \`${targetRef}\` (${upstreamUrl})`,
+            `- **Fork Release Tag**: \`${releaseTag}\``,
+            `- **Already Built**: \`${alreadyBuilt}\``,
+            `- **Force Rebuild**: \`${forceRebuild}\``,
+            `- **Should Build**: \`${shouldBuild}\``,
+          ].join('\n')
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`)
+          console.log(summary)
+          EOF
+
+  build-windows:
+    name: Build Windows x64 Installer (${{ needs.resolve.outputs.target_ref }})
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Inspect runner environment and disk space
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,2)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "OS: $($os.Caption) ($($os.Version))"
+          Write-Host "CPUs: $([Environment]::ProcessorCount)"
+
+      - name: Enable Developer Mode (symlink support)
+        run: >-
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+          /t REG_DWORD /f /v "AllowDevelopmentWithoutDevLicense" /d "1"
+
+      - name: Checkout upstream source (${{ needs.resolve.outputs.target_ref }})
+        id: checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: deepseek-ai/deepseek-harness
+          ref: ${{ needs.resolve.outputs.target_ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
+
+      - name: Configure packaging paths and pnpm store
+        run: |
+          $storeDir = Join-Path $env:RUNNER_TEMP 'pnpm-store'
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'dsh-desktop-package-cache'
+          New-Item -ItemType Directory -Force -Path $storeDir, $cacheDir | Out-Null
+          "PNPM_CONFIG_STORE_DIR=$storeDir" >> $env:GITHUB_ENV
+          "DSH_DESKTOP_PACKAGE_CACHE_DIR=$cacheDir" >> $env:GITHUB_ENV
+
+      - name: Install locked dependencies
+        run: |
+          node -e "const os=require('node:os'); console.log(JSON.stringify({node:process.version,availableParallelism:os.availableParallelism(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem(),freeMemoryBytes:os.freemem()}))"
+          pnpm --version
+          pnpm install --frozen-lockfile
+
+      - name: Configure unsigned Windows packaging environment
+        env:
+          COMPRESSION_LEVEL: ${{ inputs.compression_level || '3' }}
+        run: |
+          $envContent = @(
+            'DSH_DESKTOP_APP_ID=com.deepseek.dsh'
+            'DSH_DESKTOP_AUTO_UPDATE_ENV=production'
+            'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://policy.invalid'
+            "DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=$env:COMPRESSION_LEVEL"
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.env.windows'), "$envContent`n", [Text.UTF8Encoding]::new($false))
+
+      - name: Check packaging configuration and toolchain
+        run: pnpm run package:desktop:win:x64:unsigned --check
+
+      - name: Compile and package Windows x64 native installer
+        run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Collect artifacts and compute SHA-256 checksums
+        id: collect
+        run: |
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          $installers = @(Get-ChildItem -LiteralPath $artifactDir -Filter 'deepseek-harness-*-win-x64-unsigned.exe' -File)
+          if ($installers.Count -ne 1) {
+            Get-ChildItem -LiteralPath $artifactDir -ErrorAction SilentlyContinue | Format-Table Name, Length -AutoSize
+            throw "Expected exactly one Windows installer in $artifactDir, found $($installers.Count)"
+          }
+          $installer = $installers[0]
+          $stagingDir = Join-Path $env:RUNNER_TEMP 'windows-release-artifacts'
+          New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
+
+          $destExe = Join-Path $stagingDir $installer.Name
+          Copy-Item -LiteralPath $installer.FullName -Destination $destExe -Force
+
+          $hash = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumFile = Join-Path $stagingDir 'SHA256SUMS.txt'
+          [IO.File]::WriteAllText($checksumFile, "$hash  $($installer.Name)`n", [Text.UTF8Encoding]::new($false))
+
+          $pkg = Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'package.json') -Raw | ConvertFrom-Json
+          $commit = (git rev-parse HEAD).Trim()
+          $sizeMB = [math]::Round($installer.Length / 1MB, 2)
+
+          "staging_dir=$stagingDir" >> $env:GITHUB_OUTPUT
+          "installer_path=$destExe" >> $env:GITHUB_OUTPUT
+          "installer_name=$($installer.Name)" >> $env:GITHUB_OUTPUT
+          "checksum_path=$checksumFile" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          "size_mb=$sizeMB" >> $env:GITHUB_OUTPUT
+
+          $summaryLines = @(
+            '### Windows x64 Native Client Build'
+            "- **Version**: ``$($pkg.version)``"
+            "- **Upstream Commit**: ``$commit``"
+            "- **Installer**: ``$($installer.Name)`` ($sizeMB MB)"
+            "- **SHA-256**: ``$hash``"
+          )
+          ($summaryLines -join "`n") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: deepseek-harness-${{ steps.collect.outputs.version }}-win-x64-unsigned
+          path: ${{ steps.collect.outputs.staging_dir }}
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
+          UPSTREAM_URL: ${{ needs.resolve.outputs.upstream_url }}
+          VERSION: ${{ steps.collect.outputs.version }}
+          COMMIT_SHA: ${{ steps.collect.outputs.commit }}
+          INSTALLER_PATH: ${{ steps.collect.outputs.installer_path }}
+          INSTALLER_NAME: ${{ steps.collect.outputs.installer_name }}
+          CHECKSUM_PATH: ${{ steps.collect.outputs.checksum_path }}
+          SHA256: ${{ steps.collect.outputs.sha256 }}
+          SIZE_MB: ${{ steps.collect.outputs.size_mb }}
+        run: |
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notesLines = @(
+            '自动编译打包的 **DeepSeek Harness (dsh)** 最新 Alpha 版 Windows x64 原生桌面客户端（NSIS 安装包）。'
+            ''
+            "- **上游仓库**：``$env:UPSTREAM_REPO``"
+            "- **上游版本 / Ref**：[``$env:TARGET_REF``]($env:UPSTREAM_URL)"
+            "- **构建版本号**：``$env:VERSION``"
+            "- **上游 Commit**：``$env:COMMIT_SHA``"
+            "- **安装包**：``$env:INSTALLER_NAME``（$env:SIZE_MB MB）"
+            "- **SHA-256**：``$env:SHA256``"
+            ''
+            '> **说明**：本安装包由 GitHub Actions 基于上游源码以未签名模式（`package:desktop:win:x64:unsigned`）自动编译打包，首次运行时 Windows SmartScreen 可能会提示未知发布者，请核对上方 SHA-256 后运行。'
+          )
+          [IO.File]::WriteAllText($notesFile, (($notesLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+
+          $title = "DeepSeek Harness $env:VERSION (Windows x64)"
+          $exists = $false
+          try {
+            gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG $env:INSTALLER_PATH $env:CHECKSUM_PATH --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile --prerelease --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $env:RELEASE_TAG $env:INSTALLER_PATH $env:CHECKSUM_PATH `
+              --repo $env:GITHUB_REPOSITORY `
+              --target $env:GITHUB_REF_NAME `
+              --title $title `
+              --notes-file $notesFile `
+              --prerelease
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload packaging diagnostics on failure
+        if: failure() && steps.checkout.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-alpha-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: ${{ github.workspace }}/apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 7
