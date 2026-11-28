@@ -186,6 +186,11 @@ jobs:
         with:
           node-version: '^24.22.3'
 
+      - name: Setup .NET 10 SDK (for Windows CUA helper)
+        uses: actions/setup-dotnet@v5.4.0
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Configure packaging paths and pnpm store
         run: |
           $storeDir = Join-Path $env:RUNNER_TEMP 'pnpm-store'
@@ -199,6 +204,59 @@ jobs:
           node -e "const os=require('node:os'); console.log(JSON.stringify({node:process.version,availableParallelism:os.availableParallelism(),logicalCpus:os.cpus().length,totalMemoryBytes:os.totalmem(),freeMemoryBytes:os.freemem()}))"
           pnpm --version
           pnpm install --frozen-lockfile
+
+      - name: Build Windows CUA native helper (dsh-cua-windows.exe)
+        id: cua_helper
+        run: |
+          $csproj = 'packages/experimental/cua-windows/native/entry/CuaWindows.csproj'
+          if (-not (Test-Path -LiteralPath $csproj -PathType Leaf)) {
+            Write-Host 'Windows CUA helper project not present in this revision; skipping.'
+            'bundled=false' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $slnx = 'packages/experimental/cua-windows/native/cua-windows.slnx'
+          $restoreArgs = @()
+          if (Test-Path -LiteralPath $slnx -PathType Leaf) {
+            dotnet restore $slnx --locked-mode
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $restoreArgs = @('--no-restore')
+          }
+          $outDir = 'packages/experimental/cua-windows/native/bin/win-x64'
+          Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+          dotnet publish $csproj `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            @restoreArgs `
+            --output $outDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($required in @('dsh-cua-windows.exe', 'dsh-cua-windows.runtimeconfig.json', 'dsh-cua-windows.deps.json')) {
+            $path = Join-Path $outDir $required
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Expected Windows CUA helper file missing: $path"
+            }
+          }
+          $fileCount = (Get-ChildItem -LiteralPath $outDir -Recurse -File).Count
+          Write-Host "Built Windows CUA helper ($fileCount files) at $outDir"
+          'bundled=true' >> $env:GITHUB_OUTPUT
+
+      - name: Ensure Windows CUA helper files are unpacked outside ASAR
+        if: steps.cua_helper.outputs.bundled == 'true'
+        run: |
+          $configPath = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/scripts/electron-builder-config.mjs'
+          $content = [IO.File]::ReadAllText($configPath)
+          $winPattern = "'**/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/**/*'"
+          if ($content.Contains($winPattern)) {
+            Write-Host 'electron-builder-config.mjs already unpacks Windows CUA helper.'
+            exit 0
+          }
+          $macPattern = "'**/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/**/*'"
+          if (-not $content.Contains($macPattern)) {
+            throw "Could not find macOS CUA asarUnpack anchor in $configPath"
+          }
+          $updated = $content.Replace($macPattern, "$macPattern, $winPattern")
+          [IO.File]::WriteAllText($configPath, $updated, [Text.UTF8Encoding]::new($false))
+          Write-Host "Patched $configPath to unpack Windows CUA helper files outside ASAR."
 
       - name: Configure unsigned Windows packaging environment
         env:
@@ -217,6 +275,32 @@ jobs:
 
       - name: Compile and package Windows x64 native installer
         run: pnpm run package:desktop:win:x64:unsigned
+
+      - name: Verify bundled Windows CUA helper in unpacked app
+        if: steps.cua_helper.outputs.bundled == 'true'
+        run: |
+          $cuaDir = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/win-unpacked/resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/win-x64'
+          foreach ($required in @('dsh-cua-windows.exe', 'dsh-cua-windows.runtimeconfig.json', 'dsh-cua-windows.deps.json')) {
+            $path = Join-Path $cuaDir $required
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Unpacked Windows CUA helper file missing: $path"
+            }
+          }
+          $exe = Join-Path $cuaDir 'dsh-cua-windows.exe'
+          $psi = [Diagnostics.ProcessStartInfo]::new($exe)
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $psi.UseShellExecute = $false
+          $proc = [Diagnostics.Process]::Start($psi)
+          $stdout = $proc.StandardOutput.ReadToEnd()
+          $stderr = $proc.StandardError.ReadToEnd()
+          $proc.WaitForExit()
+          Write-Host "CUA helper exit code: $($proc.ExitCode)"
+          Write-Host "CUA helper stderr: $($stderr.Trim())"
+          if ($stderr -notmatch 'INVALID_ARGUMENT') {
+            throw "Unexpected Windows CUA helper startup output (exit $($proc.ExitCode)): stdout=$stdout stderr=$stderr"
+          }
+          Write-Host 'Verified unpacked Windows CUA helper starts cleanly with bundled .NET runtime.'
 
       - name: Collect artifacts and compute SHA-256 checksums
         id: collect
