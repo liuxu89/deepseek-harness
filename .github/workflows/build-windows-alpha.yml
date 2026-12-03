@@ -118,7 +118,12 @@ jobs:
           let alreadyBuilt = false
           try {
             const existing = ghApi(`repos/${currentRepo}/releases/tags/${encodeURIComponent(releaseTag)}`)
-            alreadyBuilt = Array.isArray(existing.assets) && existing.assets.some(a => a.name.endsWith('.exe'))
+            alreadyBuilt = !existing.draft
+              && !existing.prerelease
+              && Array.isArray(existing.assets)
+              && existing.assets.some(a => a.name.endsWith('.exe'))
+              && existing.assets.some(a => a.name.endsWith('.exe.blockmap'))
+              && existing.assets.some(a => a.name === 'stable.yml')
           } catch {
             alreadyBuilt = false
           }
@@ -258,6 +263,49 @@ jobs:
           [IO.File]::WriteAllText($configPath, $updated, [Text.UTF8Encoding]::new($false))
           Write-Host "Patched $configPath to unpack Windows CUA helper files outside ASAR."
 
+      - name: Configure GitHub Releases auto-update feed (unsigned)
+        run: |
+          $configPath = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/scripts/electron-builder-config.mjs'
+          $content = [IO.File]::ReadAllText($configPath)
+          $feedUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/"
+          $anchor = 'const update = unsigned ? undefined : resolveDesktopAutoUpdateConfig(env, resolvedPlatform, resolvedArch)'
+          if (-not $content.Contains($anchor)) {
+            throw "Could not find auto-update config anchor in $configPath"
+          }
+          $replacement = "const update = { environment: 'production', channel: resolveDesktopUpdateChannel(env), publicUrl: '$feedUrl' }"
+          $updated = $content.Replace($anchor, $replacement)
+          [IO.File]::WriteAllText($configPath, $updated, [Text.UTF8Encoding]::new($false))
+          Write-Host "Patched $configPath to emit unsigned auto-update feed pointing to $feedUrl"
+
+      - name: Resolve monotonically increasing build version
+        id: build_version
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'compute-build-version.mjs'
+          $scriptLines = @(
+            'import { readFileSync } from "node:fs"'
+            'import { join } from "node:path"'
+            'import { pathToFileURL } from "node:url"'
+            'const root = process.env.GITHUB_WORKSPACE'
+            'const pkg = JSON.parse(readFileSync(join(root, "apps", "desktop", "package.json"), "utf8"))'
+            'const mod = await import(pathToFileURL(join(root, "apps", "desktop", "scripts", "desktop-build-version.mjs")).href)'
+            'const now = new Date()'
+            'const utcDate = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, "0")}${String(now.getUTCDate()).padStart(2, "0")}`'
+            'const candidate = `${mod.desktopBuildVersionPrefix(pkg.version)}${utcDate}.${process.env.GITHUB_RUN_NUMBER}.${process.env.GITHUB_RUN_ATTEMPT}`'
+            'const validated = mod.validateDesktopBuildVersion(candidate, pkg.version)'
+            'process.stdout.write(JSON.stringify({ productVersion: pkg.version, buildVersion: validated }))'
+          )
+          [IO.File]::WriteAllText($scriptPath, (($scriptLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          $json = & node $scriptPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = $json | ConvertFrom-Json
+          if (-not $info.buildVersion) {
+            throw "Failed to resolve desktop build version from: $json"
+          }
+          Write-Host "Product version: $($info.productVersion)"
+          Write-Host "Build version:   $($info.buildVersion)"
+          "product_version=$($info.productVersion)" >> $env:GITHUB_OUTPUT
+          "build_version=$($info.buildVersion)" >> $env:GITHUB_OUTPUT
+
       - name: Configure unsigned Windows packaging environment
         env:
           COMPRESSION_LEVEL: ${{ inputs.compression_level || '3' }}
@@ -271,10 +319,22 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.env.windows'), "$envContent`n", [Text.UTF8Encoding]::new($false))
 
       - name: Check packaging configuration and toolchain
-        run: pnpm run package:desktop:win:x64:unsigned --check
+        env:
+          BUILD_VERSION: ${{ steps.build_version.outputs.build_version }}
+        run: |
+          $out = & pnpm run package:desktop:win:x64:unsigned '--' --build-version $env:BUILD_VERSION --check 2>&1
+          $exitCode = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($exitCode -ne 0) { exit $exitCode }
+          $joined = ($out | Out-String)
+          if (-not $joined.Contains("would publish $($env:BUILD_VERSION)")) {
+            throw "Expected packaging check output to confirm build version $($env:BUILD_VERSION)"
+          }
 
       - name: Compile and package Windows x64 native installer
-        run: pnpm run package:desktop:win:x64:unsigned
+        env:
+          BUILD_VERSION: ${{ steps.build_version.outputs.build_version }}
+        run: pnpm run package:desktop:win:x64:unsigned '--' --build-version $env:BUILD_VERSION
 
       - name: Verify bundled Windows CUA helper in unpacked app
         if: steps.cua_helper.outputs.bundled == 'true'
@@ -302,45 +362,161 @@ jobs:
           }
           Write-Host 'Verified unpacked Windows CUA helper starts cleanly with bundled .NET runtime.'
 
-      - name: Collect artifacts and compute SHA-256 checksums
+      - name: Verify auto-update config and unsigned signature acceptance
+        env:
+          BUILD_VERSION: ${{ steps.build_version.outputs.build_version }}
+        run: |
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'verify-auto-update.mjs'
+          $scriptLines = @(
+            'import assert from "node:assert/strict"'
+            'import { createHash } from "node:crypto"'
+            'import { createReadStream, readFileSync, statSync } from "node:fs"'
+            'import { createRequire } from "node:module"'
+            'import { join } from "node:path"'
+            'const root = process.env.GITHUB_WORKSPACE'
+            'const buildVersion = process.env.BUILD_VERSION'
+            'const repo = process.env.GITHUB_REPOSITORY'
+            'const expectedFeedUrl = `https://github.com/${repo}/releases/latest/download/`'
+            'const expectedInstallerName = `deepseek-harness-${buildVersion}-win-x64-unsigned.exe`'
+            'const desktopRequire = createRequire(join(root, "apps", "desktop", "package.json"))'
+            'const yaml = desktopRequire("js-yaml")'
+            'const { NsisUpdater } = desktopRequire("electron-updater")'
+            'const artifactDir = join(root, "apps", "desktop", ".desktop-build", "targets", "win-x64", "unsigned-artifacts")'
+            'const appUpdatePath = join(artifactDir, "win-unpacked", "resources", "app-update.yml")'
+            'const stableYmlPath = join(artifactDir, "stable.yml")'
+            'const installerPath = join(artifactDir, expectedInstallerName)'
+            'const blockmapPath = `${installerPath}.blockmap`'
+            'const appUpdateRaw = readFileSync(appUpdatePath, "utf8")'
+            'console.log("--- app-update.yml ---\n" + appUpdateRaw.trim())'
+            'const appUpdate = yaml.load(appUpdateRaw)'
+            'assert.equal(appUpdate.provider, "generic")'
+            'assert.equal(appUpdate.url, expectedFeedUrl)'
+            'assert.equal(appUpdate.channel, "stable")'
+            'assert.equal(appUpdate.publisherName, undefined, "unsigned app-update.yml must not set publisherName")'
+            'const stableRaw = readFileSync(stableYmlPath, "utf8")'
+            'console.log("--- stable.yml (raw) ---\n" + stableRaw.trim())'
+            'const stable = yaml.load(stableRaw)'
+            'assert.equal(stable.version, buildVersion)'
+            'assert.ok(Array.isArray(stable.files) && stable.files.length === 1)'
+            'assert.equal(stable.files[0].url, expectedInstallerName)'
+            'const stat = statSync(installerPath)'
+            'assert.equal(stable.files[0].size, stat.size)'
+            'assert.ok(statSync(blockmapPath).size > 0, "blockmap must exist and be non-empty")'
+            'const sha512 = createHash("sha512")'
+            'for await (const chunk of createReadStream(installerPath)) sha512.update(chunk)'
+            'const actualSha512 = sha512.digest("base64")'
+            'assert.equal(stable.files[0].sha512, actualSha512)'
+            'assert.equal(stable.sha512, actualSha512)'
+            'const updater = new NsisUpdater(null, { version: "0.1.0", isPackaged: true })'
+            'updater.autoInstallOnAppQuit = false'
+            'updater.updateConfigPath = appUpdatePath'
+            'const logs = []'
+            'updater.logger = Object.fromEntries(["info", "warn", "error", "debug"].map(l => [l, v => logs.push(String(v))]))'
+            'try {'
+            '  const sigResult = await updater.verifySignature(installerPath)'
+            '  assert.equal(sigResult, null, `Expected unsigned installer to pass verifySignature, got: ${sigResult} (logs: ${logs.join(" | ")})`)'
+            '  console.log("Verified NsisUpdater.verifySignature accepts unsigned installer with generated app-update.yml.")'
+            '} finally {'
+            '  updater.removeAllListeners()'
+            '}'
+          )
+          [IO.File]::WriteAllText($scriptPath, (($scriptLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          node $scriptPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect artifacts, rewrite update feeds, and compute SHA-256 checksums
         id: collect
+        env:
+          BUILD_VERSION: ${{ steps.build_version.outputs.build_version }}
+          PRODUCT_VERSION: ${{ steps.build_version.outputs.product_version }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
         run: |
           $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
-          $installers = @(Get-ChildItem -LiteralPath $artifactDir -Filter 'deepseek-harness-*-win-x64-unsigned.exe' -File)
-          if ($installers.Count -ne 1) {
+          $installerName = "deepseek-harness-$($env:BUILD_VERSION)-win-x64-unsigned.exe"
+          $installerPath = Join-Path $artifactDir $installerName
+          $blockmapName = "$installerName.blockmap"
+          $blockmapPath = Join-Path $artifactDir $blockmapName
+          if (-not (Test-Path -LiteralPath $installerPath -PathType Leaf)) {
             Get-ChildItem -LiteralPath $artifactDir -ErrorAction SilentlyContinue | Format-Table Name, Length -AutoSize
-            throw "Expected exactly one Windows installer in $artifactDir, found $($installers.Count)"
+            throw "Expected Windows installer missing: $installerPath"
           }
-          $installer = $installers[0]
+          if (-not (Test-Path -LiteralPath $blockmapPath -PathType Leaf)) {
+            throw "Expected Windows blockmap missing: $blockmapPath"
+          }
+
           $stagingDir = Join-Path $env:RUNNER_TEMP 'windows-release-artifacts'
+          Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 
-          $destExe = Join-Path $stagingDir $installer.Name
-          Copy-Item -LiteralPath $installer.FullName -Destination $destExe -Force
+          $destExe = Join-Path $stagingDir $installerName
+          $destBlockmap = Join-Path $stagingDir $blockmapName
+          Copy-Item -LiteralPath $installerPath -Destination $destExe -Force
+          Copy-Item -LiteralPath $blockmapPath -Destination $destBlockmap -Force
 
-          $hash = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $feedScript = Join-Path $env:RUNNER_TEMP 'prepare-feed-metadata.mjs'
+          $feedLines = @(
+            'import { readFileSync, writeFileSync } from "node:fs"'
+            'import { createRequire } from "node:module"'
+            'import { join } from "node:path"'
+            'const root = process.env.GITHUB_WORKSPACE'
+            'const repo = process.env.GITHUB_REPOSITORY'
+            'const releaseTag = process.env.RELEASE_TAG'
+            'const installerName = process.env.STAGING_INSTALLER_NAME'
+            'const artifactDir = process.env.ARTIFACT_DIR'
+            'const stagingDir = process.env.STAGING_DIR'
+            'const desktopRequire = createRequire(join(root, "apps", "desktop", "package.json"))'
+            'const yaml = desktopRequire("js-yaml")'
+            'const metadata = yaml.load(readFileSync(join(artifactDir, "stable.yml"), "utf8"))'
+            'const payloadUrl = `https://github.com/${repo}/releases/download/${encodeURIComponent(releaseTag)}/${encodeURIComponent(installerName)}`'
+            'const published = { ...metadata, files: [{ ...metadata.files[0], url: payloadUrl }], ...(metadata.path === undefined ? {} : { path: payloadUrl }) }'
+            'const dumped = yaml.dump(published)'
+            'writeFileSync(join(stagingDir, "stable.yml"), dumped, "utf8")'
+            'writeFileSync(join(stagingDir, "nightly.yml"), dumped, "utf8")'
+            'console.log("--- published stable.yml / nightly.yml ---\n" + dumped.trim())'
+          )
+          [IO.File]::WriteAllText($feedScript, (($feedLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          $env:STAGING_INSTALLER_NAME = $installerName
+          $env:ARTIFACT_DIR = $artifactDir
+          $env:STAGING_DIR = $stagingDir
+          node $feedScript
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exeHash = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $blockmapHash = (Get-FileHash -LiteralPath $destBlockmap -Algorithm SHA256).Hash.ToLowerInvariant()
           $checksumFile = Join-Path $stagingDir 'SHA256SUMS.txt'
-          [IO.File]::WriteAllText($checksumFile, "$hash  $($installer.Name)`n", [Text.UTF8Encoding]::new($false))
+          $checksumContent = @(
+            "$exeHash  $installerName"
+            "$blockmapHash  $blockmapName"
+          ) -join "`n"
+          [IO.File]::WriteAllText($checksumFile, "$checksumContent`n", [Text.UTF8Encoding]::new($false))
 
-          $pkg = Get-Content -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'package.json') -Raw | ConvertFrom-Json
           $commit = (git rev-parse HEAD).Trim()
-          $sizeMB = [math]::Round($installer.Length / 1MB, 2)
+          $installerFile = Get-Item -LiteralPath $destExe
+          $sizeMB = [math]::Round($installerFile.Length / 1MB, 2)
+          $destStableYml = Join-Path $stagingDir 'stable.yml'
+          $destNightlyYml = Join-Path $stagingDir 'nightly.yml'
 
           "staging_dir=$stagingDir" >> $env:GITHUB_OUTPUT
           "installer_path=$destExe" >> $env:GITHUB_OUTPUT
-          "installer_name=$($installer.Name)" >> $env:GITHUB_OUTPUT
+          "installer_name=$installerName" >> $env:GITHUB_OUTPUT
+          "blockmap_path=$destBlockmap" >> $env:GITHUB_OUTPUT
+          "blockmap_name=$blockmapName" >> $env:GITHUB_OUTPUT
+          "stable_yml_path=$destStableYml" >> $env:GITHUB_OUTPUT
+          "nightly_yml_path=$destNightlyYml" >> $env:GITHUB_OUTPUT
           "checksum_path=$checksumFile" >> $env:GITHUB_OUTPUT
-          "sha256=$hash" >> $env:GITHUB_OUTPUT
-          "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+          "sha256=$exeHash" >> $env:GITHUB_OUTPUT
+          "version=$($env:BUILD_VERSION)" >> $env:GITHUB_OUTPUT
+          "product_version=$($env:PRODUCT_VERSION)" >> $env:GITHUB_OUTPUT
           "commit=$commit" >> $env:GITHUB_OUTPUT
           "size_mb=$sizeMB" >> $env:GITHUB_OUTPUT
 
           $summaryLines = @(
             '### Windows x64 Native Client Build'
-            "- **Version**: ``$($pkg.version)``"
+            "- **Build Version**: ``$($env:BUILD_VERSION)`` (upstream product version ``$($env:PRODUCT_VERSION)``)"
             "- **Upstream Commit**: ``$commit``"
-            "- **Installer**: ``$($installer.Name)`` ($sizeMB MB)"
-            "- **SHA-256**: ``$hash``"
+            "- **Installer**: ``$installerName`` ($sizeMB MB)"
+            "- **SHA-256**: ``$exeHash``"
+            "- **Auto-Update Feed**: ``https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/``"
           )
           ($summaryLines -join "`n") | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -362,25 +538,32 @@ jobs:
           TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
           UPSTREAM_URL: ${{ needs.resolve.outputs.upstream_url }}
           VERSION: ${{ steps.collect.outputs.version }}
+          PRODUCT_VERSION: ${{ steps.collect.outputs.product_version }}
           COMMIT_SHA: ${{ steps.collect.outputs.commit }}
           INSTALLER_PATH: ${{ steps.collect.outputs.installer_path }}
           INSTALLER_NAME: ${{ steps.collect.outputs.installer_name }}
+          BLOCKMAP_PATH: ${{ steps.collect.outputs.blockmap_path }}
+          BLOCKMAP_NAME: ${{ steps.collect.outputs.blockmap_name }}
+          STABLE_YML_PATH: ${{ steps.collect.outputs.stable_yml_path }}
+          NIGHTLY_YML_PATH: ${{ steps.collect.outputs.nightly_yml_path }}
           CHECKSUM_PATH: ${{ steps.collect.outputs.checksum_path }}
           SHA256: ${{ steps.collect.outputs.sha256 }}
           SIZE_MB: ${{ steps.collect.outputs.size_mb }}
         run: |
+          $feedUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           $notesLines = @(
-            '自动编译打包的 **DeepSeek Harness (dsh)** 最新 Alpha 版 Windows x64 原生桌面客户端（NSIS 安装包）。'
+            '自动编译打包的 **DeepSeek Harness (dsh)** 最新 Alpha 版 Windows x64 原生桌面客户端（NSIS 安装包，支持应用内自动更新）。'
             ''
             "- **上游仓库**：``$env:UPSTREAM_REPO``"
-            "- **上游版本 / Ref**：[``$env:TARGET_REF``]($env:UPSTREAM_URL)"
+            "- **上游版本 / Ref**：[``$env:TARGET_REF``]($env:UPSTREAM_URL)（上游版本号 ``$env:PRODUCT_VERSION``）"
             "- **构建版本号**：``$env:VERSION``"
             "- **上游 Commit**：``$env:COMMIT_SHA``"
             "- **安装包**：``$env:INSTALLER_NAME``（$env:SIZE_MB MB）"
             "- **SHA-256**：``$env:SHA256``"
+            "- **自动更新源**：``$feedUrl``（同时提供 ``stable.yml`` / ``nightly.yml`` 与 ``.blockmap`` 增量更新）"
             ''
-            '> **说明**：本安装包由 GitHub Actions 基于上游源码以未签名模式（`package:desktop:win:x64:unsigned`）自动编译打包，首次运行时 Windows SmartScreen 可能会提示未知发布者，请核对上方 SHA-256 后运行。'
+            '> **说明**：本安装包由 GitHub Actions 基于上游源码以未签名模式（`package:desktop:win:x64:unsigned`）自动编译打包，并已内置 Windows 电脑操作助手（`dsh-cua-windows.exe`）与指向本仓库 Release 的自动更新源。首次运行如遇 Windows SmartScreen 提示未知发布者，请核对上方 SHA-256 后运行；如果你之前安装过未开启自动更新的旧版本，请手动覆盖安装本版本一次，后续即可在应用内自动检测并更新。'
           )
           [IO.File]::WriteAllText($notesFile, (($notesLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
@@ -394,17 +577,38 @@ jobs:
           }
 
           if ($exists) {
-            gh release upload $env:RELEASE_TAG $env:INSTALLER_PATH $env:CHECKSUM_PATH --clobber --repo $env:GITHUB_REPOSITORY
+            gh release upload $env:RELEASE_TAG $env:INSTALLER_PATH $env:BLOCKMAP_PATH $env:CHECKSUM_PATH --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile --prerelease --repo $env:GITHUB_REPOSITORY
+            gh release upload $env:RELEASE_TAG $env:STABLE_YML_PATH $env:NIGHTLY_YML_PATH --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile '--draft=false' '--prerelease=false' --latest --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $assetsJson = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json assets
+            if ($LASTEXITCODE -eq 0 -and $assetsJson) {
+              $assets = ($assetsJson | ConvertFrom-Json).assets
+              foreach ($asset in $assets) {
+                $isOldBinary = ($asset.name -like 'deepseek-harness-*.exe' -or $asset.name -like 'deepseek-harness-*.exe.blockmap')
+                if ($isOldBinary -and $asset.name -ne $env:INSTALLER_NAME -and $asset.name -ne $env:BLOCKMAP_NAME) {
+                  Write-Host "Removing stale release asset: $($asset.name)"
+                  gh release delete-asset $env:RELEASE_TAG $asset.name --yes --repo $env:GITHUB_REPOSITORY
+                }
+              }
+            }
           } else {
-            gh release create $env:RELEASE_TAG $env:INSTALLER_PATH $env:CHECKSUM_PATH `
+            gh release create $env:RELEASE_TAG `
+              $env:INSTALLER_PATH `
+              $env:BLOCKMAP_PATH `
+              $env:CHECKSUM_PATH `
+              $env:STABLE_YML_PATH `
+              $env:NIGHTLY_YML_PATH `
               --repo $env:GITHUB_REPOSITORY `
               --target $env:GITHUB_REF_NAME `
               --title $title `
               --notes-file $notesFile `
-              --prerelease
+              --draft
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $env:RELEASE_TAG '--draft=false' '--prerelease=false' --latest --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
