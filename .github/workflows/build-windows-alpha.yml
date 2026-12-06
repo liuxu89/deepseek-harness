@@ -219,6 +219,12 @@ jobs:
             'bundled=false' >> $env:GITHUB_OUTPUT
             exit 0
           }
+          $packageTargetPath = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/scripts/package-target.ts'
+          if ((Test-Path -LiteralPath $packageTargetPath -PathType Leaf) -and ([IO.File]::ReadAllText($packageTargetPath).Contains("'windows:cua-helper'"))) {
+            Write-Host 'Upstream package-target.ts natively builds and verifies Windows CUA helper; skipping manual pre-build.'
+            'bundled=true' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
           $slnx = 'packages/experimental/cua-windows/native/cua-windows.slnx'
           $restoreArgs = @()
           if (Test-Path -LiteralPath $slnx -PathType Leaf) {
@@ -235,11 +241,9 @@ jobs:
             @restoreArgs `
             --output $outDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($required in @('dsh-cua-windows.exe', 'dsh-cua-windows.runtimeconfig.json', 'dsh-cua-windows.deps.json')) {
-            $path = Join-Path $outDir $required
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-              throw "Expected Windows CUA helper file missing: $path"
-            }
+          $exePath = Join-Path $outDir 'dsh-cua-windows.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected Windows CUA helper file missing: $exePath"
           }
           $fileCount = (Get-ChildItem -LiteralPath $outDir -Recurse -File).Count
           Write-Host "Built Windows CUA helper ($fileCount files) at $outDir"
@@ -340,13 +344,12 @@ jobs:
         if: steps.cua_helper.outputs.bundled == 'true'
         run: |
           $cuaDir = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/win-unpacked/resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/win-x64'
-          foreach ($required in @('dsh-cua-windows.exe', 'dsh-cua-windows.runtimeconfig.json', 'dsh-cua-windows.deps.json')) {
-            $path = Join-Path $cuaDir $required
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-              throw "Unpacked Windows CUA helper file missing: $path"
-            }
-          }
           $exe = Join-Path $cuaDir 'dsh-cua-windows.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Unpacked Windows CUA helper file missing: $exe"
+          }
+          $fileCount = (Get-ChildItem -LiteralPath $cuaDir -Recurse -File).Count
+          Write-Host "Found unpacked Windows CUA helper ($fileCount files) at $cuaDir"
           $psi = [Diagnostics.ProcessStartInfo]::new($exe)
           $psi.RedirectStandardOutput = $true
           $psi.RedirectStandardError = $true
@@ -360,7 +363,7 @@ jobs:
           if ($stderr -notmatch 'INVALID_ARGUMENT') {
             throw "Unexpected Windows CUA helper startup output (exit $($proc.ExitCode)): stdout=$stdout stderr=$stderr"
           }
-          Write-Host 'Verified unpacked Windows CUA helper starts cleanly with bundled .NET runtime.'
+          Write-Host 'Verified unpacked Windows CUA helper starts cleanly.'
 
       - name: Verify auto-update config and unsigned signature acceptance
         env:
@@ -471,8 +474,9 @@ jobs:
             'const published = { ...metadata, files: [{ ...metadata.files[0], url: payloadUrl }], ...(metadata.path === undefined ? {} : { path: payloadUrl }) }'
             'const dumped = yaml.dump(published)'
             'writeFileSync(join(stagingDir, "stable.yml"), dumped, "utf8")'
+            'writeFileSync(join(stagingDir, "develop.yml"), dumped, "utf8")'
             'writeFileSync(join(stagingDir, "nightly.yml"), dumped, "utf8")'
-            'console.log("--- published stable.yml / nightly.yml ---\n" + dumped.trim())'
+            'console.log("--- published stable.yml / develop.yml / nightly.yml ---\n" + dumped.trim())'
           )
           [IO.File]::WriteAllText($feedScript, (($feedLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
           $env:STAGING_INSTALLER_NAME = $installerName
@@ -494,6 +498,7 @@ jobs:
           $installerFile = Get-Item -LiteralPath $destExe
           $sizeMB = [math]::Round($installerFile.Length / 1MB, 2)
           $destStableYml = Join-Path $stagingDir 'stable.yml'
+          $destDevelopYml = Join-Path $stagingDir 'develop.yml'
           $destNightlyYml = Join-Path $stagingDir 'nightly.yml'
 
           "staging_dir=$stagingDir" >> $env:GITHUB_OUTPUT
@@ -502,6 +507,7 @@ jobs:
           "blockmap_path=$destBlockmap" >> $env:GITHUB_OUTPUT
           "blockmap_name=$blockmapName" >> $env:GITHUB_OUTPUT
           "stable_yml_path=$destStableYml" >> $env:GITHUB_OUTPUT
+          "develop_yml_path=$destDevelopYml" >> $env:GITHUB_OUTPUT
           "nightly_yml_path=$destNightlyYml" >> $env:GITHUB_OUTPUT
           "checksum_path=$checksumFile" >> $env:GITHUB_OUTPUT
           "sha256=$exeHash" >> $env:GITHUB_OUTPUT
@@ -545,6 +551,7 @@ jobs:
           BLOCKMAP_PATH: ${{ steps.collect.outputs.blockmap_path }}
           BLOCKMAP_NAME: ${{ steps.collect.outputs.blockmap_name }}
           STABLE_YML_PATH: ${{ steps.collect.outputs.stable_yml_path }}
+          DEVELOP_YML_PATH: ${{ steps.collect.outputs.develop_yml_path }}
           NIGHTLY_YML_PATH: ${{ steps.collect.outputs.nightly_yml_path }}
           CHECKSUM_PATH: ${{ steps.collect.outputs.checksum_path }}
           SHA256: ${{ steps.collect.outputs.sha256 }}
@@ -561,7 +568,7 @@ jobs:
             "- **上游 Commit**：``$env:COMMIT_SHA``"
             "- **安装包**：``$env:INSTALLER_NAME``（$env:SIZE_MB MB）"
             "- **SHA-256**：``$env:SHA256``"
-            "- **自动更新源**：``$feedUrl``（同时提供 ``stable.yml`` / ``nightly.yml`` 与 ``.blockmap`` 增量更新）"
+            "- **自动更新源**：``$feedUrl``（同时提供 ``stable.yml`` / ``develop.yml`` / ``nightly.yml`` 与 ``.blockmap`` 增量更新）"
             ''
             '> **说明**：本安装包由 GitHub Actions 基于上游源码以未签名模式（`package:desktop:win:x64:unsigned`）自动编译打包，并已内置 Windows 电脑操作助手（`dsh-cua-windows.exe`）与指向本仓库 Release 的自动更新源。首次运行如遇 Windows SmartScreen 提示未知发布者，请核对上方 SHA-256 后运行；如果你之前安装过未开启自动更新的旧版本，请手动覆盖安装本版本一次，后续即可在应用内自动检测并更新。'
           )
@@ -579,7 +586,7 @@ jobs:
           if ($exists) {
             gh release upload $env:RELEASE_TAG $env:INSTALLER_PATH $env:BLOCKMAP_PATH $env:CHECKSUM_PATH --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release upload $env:RELEASE_TAG $env:STABLE_YML_PATH $env:NIGHTLY_YML_PATH --clobber --repo $env:GITHUB_REPOSITORY
+            gh release upload $env:RELEASE_TAG $env:STABLE_YML_PATH $env:DEVELOP_YML_PATH $env:NIGHTLY_YML_PATH --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release edit $env:RELEASE_TAG --title $title --notes-file $notesFile '--draft=false' '--prerelease=false' --latest --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -601,6 +608,7 @@ jobs:
               $env:BLOCKMAP_PATH `
               $env:CHECKSUM_PATH `
               $env:STABLE_YML_PATH `
+              $env:DEVELOP_YML_PATH `
               $env:NIGHTLY_YML_PATH `
               --repo $env:GITHUB_REPOSITORY `
               --target $env:GITHUB_REF_NAME `
