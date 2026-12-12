@@ -310,6 +310,28 @@ jobs:
           [IO.File]::WriteAllText($configPath, $updated, [Text.UTF8Encoding]::new($false))
           Write-Host "Patched $configPath to emit unsigned auto-update feed pointing to $feedUrl"
 
+      - name: Patch Windows app-cast build for MSVC 14.52+ STL1011
+        run: |
+          $buildScript = Join-Path $env:GITHUB_WORKSPACE 'packages/experimental/app-cast/native/build.mjs'
+          if (-not (Test-Path -LiteralPath $buildScript -PathType Leaf)) {
+            Write-Host 'app-cast native build script not present in this revision; skipping.'
+            exit 0
+          }
+          $content = [IO.File]::ReadAllText($buildScript)
+          $macro = '_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS'
+          if ($content.Contains($macro)) {
+            Write-Host 'app-cast native build script already silences STL1011.'
+            exit 0
+          }
+          $anchor = "'/std:c++17'"
+          if (-not $content.Contains($anchor)) {
+            Write-Host 'app-cast native build script no longer uses /std:c++17; skipping patch.'
+            exit 0
+          }
+          $updated = $content.Replace($anchor, "'/std:c++17', '/D$macro'")
+          [IO.File]::WriteAllText($buildScript, $updated, [Text.UTF8Encoding]::new($false))
+          Write-Host "Patched $buildScript to define $macro for MSVC 14.52+ WinRT C++17 compatibility."
+
       - name: Resolve monotonically increasing build version
         id: build_version
         run: |
