@@ -1,13 +1,13 @@
-name: Build Windows Native Client (Latest Alpha)
+name: Build Windows Native Client (Latest Release)
 
 on:
   schedule:
-    # Check upstream deepseek-ai/deepseek-harness for new alpha releases every 6 hours.
-    - cron: '0 */6 * * *'
+    # Check upstream deepseek-ai/deepseek-harness every hour at minute 23 (off-peak to avoid top-of-hour GitHub cron drops).
+    - cron: '23 * * * *'
   workflow_dispatch:
     inputs:
       source_ref:
-        description: '上游源码 tag 或分支（留空自动检测最新 alpha 版本，例如 dsh-v0.2.3-alpha.3）'
+        description: '上游源码 tag 或分支（留空自动检测最新官方 Release，含正式版/RC/Beta/Alpha，例如 dsh-v0.3.0-alpha.1）'
         type: string
         default: ''
         required: false
@@ -32,7 +32,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-windows-alpha-${{ inputs.source_ref || 'latest-alpha' }}
+  group: build-windows-alpha-${{ inputs.source_ref || 'latest-release' }}
   cancel-in-progress: false
 
 env:
@@ -41,7 +41,7 @@ env:
 
 jobs:
   resolve:
-    name: Resolve latest upstream alpha
+    name: Resolve latest upstream release
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -50,7 +50,7 @@ jobs:
       release_tag: ${{ steps.detect.outputs.release_tag }}
       upstream_url: ${{ steps.detect.outputs.upstream_url }}
     steps:
-      - name: Detect latest upstream alpha release
+      - name: Detect latest upstream release
         id: detect
         env:
           GH_TOKEN: ${{ github.token }}
@@ -71,15 +71,42 @@ jobs:
             return JSON.parse(out)
           }
 
-          function parseAlphaVersion(tag) {
-            const m = /^dsh-v(\d+)\.(\d+)\.(\d+)-alpha\.(\d+)$/.exec(tag)
+          function parseReleaseVersion(tag) {
+            const m = /^dsh-v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(tag)
             if (!m) return null
-            return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+            const prerelease = m[4]
+              ? m[4].split('.').map(id => (/^\d+$/.test(id) ? Number(id) : id))
+              : []
+            return {
+              major: Number(m[1]),
+              minor: Number(m[2]),
+              patch: Number(m[3]),
+              prerelease,
+            }
           }
 
           function compareVersionDesc(a, b) {
-            for (let i = 0; i < 4; i++) {
-              if (a[i] !== b[i]) return b[i] - a[i]
+            if (a.major !== b.major) return b.major - a.major
+            if (a.minor !== b.minor) return b.minor - a.minor
+            if (a.patch !== b.patch) return b.patch - a.patch
+            const aPre = a.prerelease
+            const bPre = b.prerelease
+            if (aPre.length === 0 && bPre.length === 0) return 0
+            if (aPre.length === 0) return -1
+            if (bPre.length === 0) return 1
+            const len = Math.max(aPre.length, bPre.length)
+            for (let i = 0; i < len; i++) {
+              if (i >= aPre.length) return 1
+              if (i >= bPre.length) return -1
+              const ai = aPre[i]
+              const bi = bPre[i]
+              if (ai === bi) continue
+              const aNum = typeof ai === 'number'
+              const bNum = typeof bi === 'number'
+              if (aNum && bNum) return bi - ai
+              if (aNum) return 1
+              if (bNum) return -1
+              return ai < bi ? 1 : -1
             }
             return 0
           }
@@ -102,14 +129,14 @@ jobs:
             }
           } else {
             const releases = ghApi(`repos/${upstreamRepo}/releases?per_page=100`)
-            const alphaReleases = releases
-              .filter(r => !r.draft && parseAlphaVersion(r.tag_name) !== null)
-              .sort((a, b) => compareVersionDesc(parseAlphaVersion(a.tag_name), parseAlphaVersion(b.tag_name)))
+            const dshReleases = releases
+              .filter(r => !r.draft && parseReleaseVersion(r.tag_name) !== null)
+              .sort((a, b) => compareVersionDesc(parseReleaseVersion(a.tag_name), parseReleaseVersion(b.tag_name)))
 
-            if (alphaReleases.length === 0) {
-              throw new Error(`No alpha releases matching dsh-vX.Y.Z-alpha.N found in ${upstreamRepo}`)
+            if (dshReleases.length === 0) {
+              throw new Error(`No releases matching dsh-vX.Y.Z[-(pre)] found in ${upstreamRepo}`)
             }
-            const latest = alphaReleases[0]
+            const latest = dshReleases[0]
             targetRef = latest.tag_name
             releaseTag = latest.tag_name
             upstreamUrl = latest.html_url
@@ -124,6 +151,8 @@ jobs:
               && existing.assets.some(a => a.name.endsWith('.exe'))
               && existing.assets.some(a => a.name.endsWith('.exe.blockmap'))
               && existing.assets.some(a => a.name === 'stable.yml')
+              && existing.assets.some(a => a.name === 'develop.yml')
+              && existing.assets.some(a => a.name === 'nightly.yml')
           } catch {
             alreadyBuilt = false
           }
@@ -138,7 +167,7 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `${outputLines.join('\n')}\n`)
 
           const summary = [
-            '### Upstream Alpha Check',
+            '### Upstream Release Check',
             `- **Upstream**: \`${upstreamRepo}\``,
             `- **Target Ref**: \`${targetRef}\` (${upstreamUrl})`,
             `- **Fork Release Tag**: \`${releaseTag}\``,
@@ -331,7 +360,8 @@ jobs:
           $out | ForEach-Object { Write-Host $_ }
           if ($exitCode -ne 0) { exit $exitCode }
           $joined = ($out | Out-String)
-          if (-not $joined.Contains("would publish $($env:BUILD_VERSION)")) {
+          $expectedPattern = 'would (?:publish|build) ' + [regex]::Escape($env:BUILD_VERSION)
+          if ($joined -notmatch $expectedPattern) {
             throw "Expected packaging check output to confirm build version $($env:BUILD_VERSION)"
           }
 
@@ -340,10 +370,11 @@ jobs:
           BUILD_VERSION: ${{ steps.build_version.outputs.build_version }}
         run: pnpm run package:desktop:win:x64:unsigned '--' --build-version $env:BUILD_VERSION
 
-      - name: Verify bundled Windows CUA helper in unpacked app
+      - name: Verify bundled Windows native helpers in unpacked app
         if: steps.cua_helper.outputs.bundled == 'true'
         run: |
-          $cuaDir = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/win-unpacked/resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai/dsh-cua-windows/native/bin/win-x64'
+          $unpackedModules = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/win-unpacked/resources/app.asar.unpacked/dsh/node_modules/@deepseek-ai'
+          $cuaDir = Join-Path $unpackedModules 'dsh-cua-windows/native/bin/win-x64'
           $exe = Join-Path $cuaDir 'dsh-cua-windows.exe'
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
             throw "Unpacked Windows CUA helper file missing: $exe"
@@ -364,6 +395,22 @@ jobs:
             throw "Unexpected Windows CUA helper startup output (exit $($proc.ExitCode)): stdout=$stdout stderr=$stderr"
           }
           Write-Host 'Verified unpacked Windows CUA helper starts cleanly.'
+
+          if (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'packages/experimental/app-cast/native/build.mjs') -PathType Leaf) {
+            $appCastExe = Join-Path $unpackedModules 'dsh-app-cast/native/bin/win32-x64/dsh-app-cast-helper.exe'
+            if (-not (Test-Path -LiteralPath $appCastExe -PathType Leaf)) {
+              throw "Unpacked Windows app-cast helper missing: $appCastExe"
+            }
+            Write-Host "Verified unpacked Windows app-cast helper at $appCastExe"
+          }
+
+          if (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'packages/experimental/cua-animations/native/build.mjs') -PathType Leaf) {
+            $animatorExe = Join-Path $unpackedModules 'dsh-cua-animations/native/bin/win32-x64/dsh-cua-animator.exe'
+            if (-not (Test-Path -LiteralPath $animatorExe -PathType Leaf)) {
+              throw "Unpacked Windows CUA animator missing: $animatorExe"
+            }
+            Write-Host "Verified unpacked Windows CUA animator at $animatorExe"
+          }
 
       - name: Verify auto-update config and unsigned signature acceptance
         env:
@@ -560,7 +607,7 @@ jobs:
           $feedUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/"
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           $notesLines = @(
-            '自动编译打包的 **DeepSeek Harness (dsh)** 最新 Alpha 版 Windows x64 原生桌面客户端（NSIS 安装包，支持应用内自动更新）。'
+            '自动编译打包的 **DeepSeek Harness (dsh)** 最新官方版本 Windows x64 原生桌面客户端（NSIS 安装包，支持应用内自动更新）。'
             ''
             "- **上游仓库**：``$env:UPSTREAM_REPO``"
             "- **上游版本 / Ref**：[``$env:TARGET_REF``]($env:UPSTREAM_URL)（上游版本号 ``$env:PRODUCT_VERSION``）"
@@ -570,7 +617,7 @@ jobs:
             "- **SHA-256**：``$env:SHA256``"
             "- **自动更新源**：``$feedUrl``（同时提供 ``stable.yml`` / ``develop.yml`` / ``nightly.yml`` 与 ``.blockmap`` 增量更新）"
             ''
-            '> **说明**：本安装包由 GitHub Actions 基于上游源码以未签名模式（`package:desktop:win:x64:unsigned`）自动编译打包，并已内置 Windows 电脑操作助手（`dsh-cua-windows.exe`）与指向本仓库 Release 的自动更新源。首次运行如遇 Windows SmartScreen 提示未知发布者，请核对上方 SHA-256 后运行；如果你之前安装过未开启自动更新的旧版本，请手动覆盖安装本版本一次，后续即可在应用内自动检测并更新。'
+            '> **说明**：本安装包由 GitHub Actions 基于上游源码以未签名模式（`package:desktop:win:x64:unsigned`）自动编译打包，并已内置该版本对应的 Windows 原生组件（CUA 电脑操作助手 / 窗口预览与边框动画等）及指向本仓库 Release 的自动更新源。首次运行如遇 Windows SmartScreen 提示未知发布者，请核对上方 SHA-256 后运行；如果你之前安装过未开启自动更新的旧版本，请手动覆盖安装本版本一次，后续即可在应用内自动检测并更新。'
           )
           [IO.File]::WriteAllText($notesFile, (($notesLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
